@@ -1,0 +1,4 @@
+obj/
+GameData/KSPFixDockingSnap/*.dll
+GameData/*.zip
+__pycache__/
