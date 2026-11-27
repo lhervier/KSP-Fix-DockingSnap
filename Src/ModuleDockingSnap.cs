@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Globalization;
+using HarmonyLib;
 using UnityEngine;
 
 namespace com.github.lhervier.ksp.fix.dockingsnap
@@ -29,9 +30,14 @@ namespace com.github.lhervier.ksp.fix.dockingsnap
         [UI_FloatRange(minValue = 1f, maxValue = 100f, stepIncrement = 1f, affectSymCounterparts = UI_Scene.None)]
         public float speed = 10f;
 
-        /// <summary>How much of the gap the capture left is closed, in percent.</summary>
-        [KSPField(isPersistant = true, guiActive = false, guiName = "Alignment", guiUnits = " %", guiFormat = "F0")]
+        /// <summary>How far the alignment went, in percent of its course; the gap closes along an eased curve of it (see
+        /// <see cref="Aimed"/>). At 100 %, the ports may still be settling against each other.</summary>
+        [KSPField(isPersistant = true)]
         public float progress;
+
+        /// <summary>The progress shown to the player: never 100 % before the ports are settled against each other.</summary>
+        [KSPField(guiActive = false, guiName = "Alignment", guiUnits = " %", guiFormat = "F0")]
+        public float shownProgress;
 
         /// <summary>Whether the port is docked in place and not aligned yet.</summary>
         [KSPField(isPersistant = true)]
@@ -61,10 +67,24 @@ namespace com.github.lhervier.ksp.fix.dockingsnap
         // Physics steps between two moves of the joint's rest.
         private const int RestEvery = 5;
 
+        // Once the course is done, the docking ends when the ports have moved less than this from each other for this
+        // long, or after this long anyway.
+        private const float StillDistance = 0.0002f;
+        private const float StillAngle = 0.05f;
+        private const float StillTime = 0.5f;
+        private const float SettleTimeout = 3f;
+
         /// <summary>The driving modules of the pairs docked in place and not aligned yet, among the loaded vessels.</summary>
         private static readonly HashSet<ModuleDockingSnap> drivers = new HashSet<ModuleDockingSnap>();
 
+        /// <summary>The autostruts a part holds; private in the game.</summary>
+        private static readonly AccessTools.FieldRef<Part, List<PartJoint>> autoStrutJoints =
+            AccessTools.FieldRefAccess<Part, List<PartJoint>>("autoStrutJoints");
+
         private float lagTime;
+        private float settleTime;
+        private float stillTime;
+        private Pose stillGap;
         private int steps;
         private int loggedTenth;
 
@@ -111,6 +131,7 @@ namespace com.github.lhervier.ksp.fix.dockingsnap
                     other.speed = speed;
                 }
             };
+            shownProgress = Shown(progress);
             Show();
             if (active && HighLogic.LoadedSceneIsFlight)
             {
@@ -133,8 +154,10 @@ namespace com.github.lhervier.ksp.fix.dockingsnap
             nodeIndex = part.Modules.IndexOf(own);
             gap = g.Write();
             progress = 0f;
+            shownProgress = 0f;
             aligning = false;
             lagTime = 0f;
+            settleTime = 0f;
             steps = 0;
             loggedTenth = 0;
             Show();
@@ -181,7 +204,7 @@ namespace com.github.lhervier.ksp.fix.dockingsnap
         {
             Fields[nameof(aligning)].guiActive = active;
             Fields[nameof(speed)].guiActive = active;
-            Fields[nameof(progress)].guiActive = active;
+            Fields[nameof(shownProgress)].guiActive = active;
             Actions[nameof(StartAligningAction)].active = active;
             Actions[nameof(StopAligningAction)].active = active;
             Actions[nameof(ToggleAligningAction)].active = active;
@@ -268,19 +291,24 @@ namespace com.github.lhervier.ksp.fix.dockingsnap
             Step(other, dn, en, g0);
         }
 
-        /// <summary>Moves the alignment one physics step on, stopping it when the vessels can no longer follow, ending
-        /// the docking in place at 100 %.</summary>
+        /// <summary>Moves the alignment one physics step on, stopping it when the vessels can no longer follow; once its
+        /// course is done, ends the docking in place when the ports are settled against each other.</summary>
         private void Step(ModuleDockingSnap other, ModuleDockingNode dn, ModuleDockingNode en, Pose g0)
         {
             Pose closed = PortGeometry.Closed(g0);
+            Pose liveGap = PortGeometry.LiveGap(dn, en);
             float before = progress / 100f;
+            if (before >= 1f)
+            {
+                Settle(other, liveGap, closed);
+                return;
+            }
             float now = Mathf.Min(1f, before + speed / 100f * TimeWarp.fixedDeltaTime);
-            Pose aimed = Pose.Lerp(g0, closed, now).Normalized();
+            Pose aimed = Aimed(g0, closed, now);
 
             // The live gap lagging behind the one aimed at so far: the vessels cannot follow, the switch goes off
             // instead of tearing the joints.
-            Pose liveGap = PortGeometry.LiveGap(dn, en);
-            Pose lastAimed = Pose.Lerp(g0, closed, before);
+            Pose lastAimed = Aimed(g0, closed, before);
             float lagDistance = (liveGap.Pos - lastAimed.Pos).magnitude;
             float lagAngle = Pose.Angle(liveGap.Rot, lastAimed.Rot);
             lagTime = lagDistance > StallDistance || lagAngle > StallAngle ? lagTime + TimeWarp.fixedDeltaTime : 0f;
@@ -294,7 +322,7 @@ namespace com.github.lhervier.ksp.fix.dockingsnap
                 return;
             }
 
-            // The joint's rest moves every few steps only, and at the end.
+            // The joint's rest moves every few steps only, and at the end of the course.
             steps++;
             if (steps % RestEvery != 0 && now < 1f)
             {
@@ -315,28 +343,105 @@ namespace com.github.lhervier.ksp.fix.dockingsnap
             {
                 loggedTenth = Mathf.FloorToInt(now * 10f);
                 Log.Debug(string.Format(CultureInfo.InvariantCulture,
-                    "{0}: alignment {1:F0} %, ports {2:F1} mm off the aimed gap", vessel.GetDisplayName(), now * 100f,
-                    lagDistance * 1000f));
+                    "{0}: alignment {1:F0} %, ports {2:F1} mm and {3:F2} degree(s) off the aimed gap",
+                    vessel.GetDisplayName(), now * 100f, lagDistance * 1000f, lagAngle));
             }
             SetProgress(other, now);
-            if (now >= 1f)
+            settleTime = 0f;
+        }
+
+        /// <summary>
+        /// The gap aimed at a share <paramref name="t"/> of the alignment's course, from the gap the capture left to the
+        /// closed one, along an eased curve: the ports start and stop at rest.
+        /// </summary>
+        private static Pose Aimed(Pose g0, Pose closed, float t)
+        {
+            // Smoothstep: the joint's rest neither starts nor stops dead, the vessels are never kicked.
+            t = Mathf.Clamp01(t);
+            return Pose.Lerp(g0, closed, t * t * (3f - 2f * t)).Normalized();
+        }
+
+        /// <summary>Waits, the alignment's course done, for the ports to settle against each other, then ends the
+        /// docking in place: settled, or after a while however they move.</summary>
+        private void Settle(ModuleDockingSnap other, Pose liveGap, Pose closed)
+        {
+            float distance = liveGap.Pos.magnitude;
+            float angle = Pose.Angle(liveGap.Rot, closed.Rot);
+            // Settled means still, not closed: under a load, the joint between the ports holds them a few millimetres
+            // off the closed gap for good (about 3 mm on the inverted Mun bench, before and after the eased course).
+            // The gap is measured against the one of the last move, and the stillness counted from it.
+            if (settleTime == 0f || (liveGap.Pos - stillGap.Pos).magnitude > StillDistance ||
+                Pose.Angle(liveGap.Rot, stillGap.Rot) > StillAngle)
             {
-                other.End();
-                End();
-                // The autostruts across the ports were built on the gap the capture left: built again on the
-                // aligned ports.
-                vessel.CycleAllAutoStrut();
-                ScreenMessages.PostScreenMessage("Ports aligned: docking complete", 3f);
-                Log.Info(string.Format(CultureInfo.InvariantCulture, "{0}: ports aligned, {1:F1} mm and {2:F2} degree(s) " +
-                    "from the docked pose", vessel.GetDisplayName(), liveGap.Pos.magnitude * 1000f,
-                    Pose.Angle(liveGap.Rot, closed.Rot)));
+                stillGap = liveGap;
+                stillTime = 0f;
             }
+            else
+            {
+                stillTime += TimeWarp.fixedDeltaTime;
+            }
+            settleTime += TimeWarp.fixedDeltaTime;
+            bool settled = stillTime >= StillTime;
+            if (!settled && settleTime < SettleTimeout)
+            {
+                return;
+            }
+            other.End();
+            End();
+            int cycled = CycleAutoStrutsAcross(other);
+            ScreenMessages.PostScreenMessage("Ports aligned: docking complete", 3f);
+            Log.Info(string.Format(CultureInfo.InvariantCulture, "{0}: ports aligned{1} after {2:F2} s, {3:F1} mm and " +
+                "{4:F2} degree(s) from the docked pose, {5} part(s) with autostruts across the ports cycled",
+                vessel.GetDisplayName(), settled ? "" : " (not settled)", settleTime, distance * 1000f, angle, cycled));
+        }
+
+        /// <summary>
+        /// Builds again the autostruts that go across this pair's ports, born on the gap the capture left, on the
+        /// ports as they stand now. The other autostruts of the vessel are left alone. Returns the number of parts whose
+        /// autostruts were cycled.
+        /// </summary>
+        private int CycleAutoStrutsAcross(ModuleDockingSnap other)
+        {
+            // Cycling every autostrut of the vessel (Vessel.CycleAllAutoStrut) lets the whole vessel go for a physics
+            // step before the coroutine builds them again: the structure sags and jerks. Only the parts holding an
+            // autostrut whose two ends stand on either side of the ports are cycled.
+            Part child = part.parent == other.part ? part : other.part;
+            int cycled = 0;
+            foreach (Part p in vessel.parts)
+            {
+                List<PartJoint> joints = autoStrutJoints(p);
+                if (joints == null)
+                {
+                    continue;
+                }
+                foreach (PartJoint j in joints)
+                {
+                    if (j != null && j.Host != null && j.Target != null &&
+                        PortGeometry.HangsFrom(j.Host, child) != PortGeometry.HangsFrom(j.Target, child))
+                    {
+                        p.CycleAutoStrut();
+                        cycled++;
+                        break;
+                    }
+                }
+            }
+            return cycled;
         }
 
         private void SetProgress(ModuleDockingSnap other, float share)
         {
             progress = share * 100f;
             other.progress = progress;
+            shownProgress = Shown(progress);
+            other.shownProgress = shownProgress;
+        }
+
+        /// <summary>The progress to show the player for a progress of the course: 100 % only once the docking in place
+        /// has ended.</summary>
+        private static float Shown(float course)
+        {
+            // Floored, as the field shows no decimals: 99.6 would read 100.
+            return Mathf.Min(99f, Mathf.Floor(course));
         }
     }
 }
