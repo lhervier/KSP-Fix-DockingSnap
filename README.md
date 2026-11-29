@@ -1,5 +1,12 @@
 # Docking Snap Fix
 
+> [!IMPORTANT]
+> **This mod is no longer maintained here.** It has been merged into **[No More Workarounds](https://github.com/lhervier/KSP-Fix-NoMoreWorkarounds)**,
+> a single pack of fixes for KSP 1.12: this fix now lives in [its documentation](https://github.com/lhervier/KSP-Fix-NoMoreWorkarounds/tree/main/docs/docking/docking-snap).
+>
+> If you installed it, remove its `GameData/KSPFixDockingSnap` folder before installing No More Workarounds,
+> or its patches would be applied twice.
+
 **⚠️ Not finished yet.** This is a new fix, not a finished mod. The code and the conclusions on this page can still
 change.
 
